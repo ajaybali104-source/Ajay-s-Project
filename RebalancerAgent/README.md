@@ -1,5 +1,8 @@
 # RebalancerAgent
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](../LICENSE)
+[![Python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+
 A Claude Code **agent** + **skill** that analyses and rebalances an Indian
 mutual-fund portfolio from two broker Excel exports — using only free, public
 AMFI NAV data (via `mfapi.in`). No brokerage login or API key required.
