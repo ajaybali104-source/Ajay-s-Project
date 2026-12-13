@@ -59,6 +59,10 @@ python3 ~/.claude/skills/portfolio-rebalancer/scripts/rebalance.py \
 Or ask Claude Code to use the **portfolio-rebalancer** agent; it will request
 the two Excel files if you don't supply them.
 
+## License
+
+Released under the [MIT License](../LICENSE).
+
 ## Disclaimer
 
 Analysis from public AMFI NAV data — **not investment advice**. NAVs and risk
