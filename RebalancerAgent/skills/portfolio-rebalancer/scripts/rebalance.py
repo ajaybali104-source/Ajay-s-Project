@@ -439,7 +439,8 @@ def pick_priced_code(candidates, units, broker_value, bench_monthly, rf,
     return None
 
 
-def analyse_broker(holdings_path, sip_path, benchmark, rf, output):
+def analyse_broker(holdings_path, sip_path, benchmark, rf, output,
+                   simulate_since=None):
     """Two-file broker workflow: resolve AMFI codes from names + sub-category,
     then rank & trim (no fixed targets) + Direct-switch/peer alternatives."""
     print("Loading broker files ...")
@@ -568,11 +569,16 @@ def analyse_broker(holdings_path, sip_path, benchmark, rf, output):
     # ---- revised SIP allocation (reallocate the same pool per the analysis) ----
     revised_sip = build_revised_sip(port, total, sip_df) if not sip_df.empty else None
 
+    # ---- optional SIP backtest: current vs suggested plan since a start month ----
+    sim = None
+    if simulate_since is not None and revised_sip is not None:
+        sim = simulate_sip(port, revised_sip, simulate_since)
+
     render_broker(port, total, port_xirr, cat, sip_df, revised_sip, alt, rf,
-                  unresolved, bench_cagr3, bench_cagr5)
+                  unresolved, bench_cagr3, bench_cagr5, sim)
     if output:
         write_report_broker(output, port, cat, sip_df, revised_sip, alt, total,
-                            port_xirr, unresolved)
+                            port_xirr, unresolved, sim)
         print(f"\nSaved detailed report -> {output}")
 
 
@@ -807,6 +813,105 @@ def build_revised_sip(port, total, sip_df):
     return out
 
 
+def _month_firsts(since_date, until_date):
+    """1st-of-month dates from `since_date` through `until_date` inclusive."""
+    dates, y, m = [], since_date.year, since_date.month
+    while (y, m) <= (until_date.year, until_date.month):
+        dates.append(dt.date(y, m, 1))
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return dates
+
+
+def _simulate_plan(amounts_by_code, name_by_code, cat_by_code, dates):
+    """Backtest one monthly-SIP plan: buy `amount` of each fund at the NAV on
+    (or just before) each date, value units at the latest NAV. Installments
+    before a fund's inception are skipped (partial history is reported).
+    Returns (per_fund_df, total_invested, current_value, xirr)."""
+    rows, cf_d, cf_a, tot_inv, tot_val = [], [], [], 0.0, 0.0
+    for code, amt in amounts_by_code.items():
+        if amt <= 0:
+            continue
+        try:
+            nav_df, _ = fetch_nav(code)
+        except Exception:  # noqa
+            continue
+        s = nav_df["nav"]
+        latest = float(s.iloc[-1])
+        first = s.index[0]
+        units = inv = 0.0
+        nmo = 0
+        for d in dates:
+            if pd.Timestamp(d) < first:
+                continue
+            nav = s.asof(pd.Timestamp(d))
+            if pd.isna(nav) or nav <= 0:
+                continue
+            units += amt / float(nav)
+            inv += amt
+            nmo += 1
+            cf_d.append(d)
+            cf_a.append(-amt)
+        if inv <= 0:
+            continue
+        val = units * latest
+        tot_inv += inv
+        tot_val += val
+        rows.append({
+            "Scheme": name_by_code.get(code, str(code)),
+            "Category": cat_by_code.get(code, "?"),
+            "Monthly (₹)": amt,
+            "Installments": nmo,
+            "Invested (₹)": round(inv),
+            "Value (₹)": round(val),
+            "Gain (₹)": round(val - inv),
+            "Gain %": 100 * (val - inv) / inv,
+            "Since": str(first.date()) if nmo < len(dates) else "",
+        })
+    if not rows:
+        return pd.DataFrame(), 0.0, 0.0, float("nan")
+    cf_d.append(dt.date.today())
+    cf_a.append(tot_val)
+    px = xirr(cf_d, cf_a) if tot_val > 0 else float("nan")
+    df = pd.DataFrame(rows).sort_values("Gain %", ascending=False)
+    return df, tot_inv, tot_val, px
+
+
+def simulate_sip(port, revised_sip, since_date):
+    """Backtest the CURRENT vs the SUGGESTED (revised) SIP plan from
+    `since_date` to today, investing each plan's monthly amounts at real AMFI
+    NAVs. Reuses the codes/NAVs already resolved for the analysis. Returns a
+    dict of per-plan results, or None if there is nothing to simulate.
+    """
+    code_by_name = dict(zip(port["Scheme"], port["Code"]))
+    name_by_code = dict(zip(port["Code"], port["Scheme"]))
+    cat_by_code = dict(zip(port["Code"], port["Category"]))
+    cur_amt, rev_amt = {}, {}
+    for _, r in revised_sip.iterrows():
+        code = code_by_name.get(r["Scheme"])
+        if code is None:
+            continue
+        if r["Current SIP (₹)"] > 0:
+            cur_amt[code] = float(r["Current SIP (₹)"])
+        if r["Revised SIP (₹)"] > 0:
+            rev_amt[code] = float(r["Revised SIP (₹)"])
+    if not cur_amt and not rev_amt:
+        return None
+    dates = _month_firsts(since_date, dt.date.today())
+    if not dates:
+        return None
+    cur_df, cur_inv, cur_val, cur_px = _simulate_plan(
+        cur_amt, name_by_code, cat_by_code, dates)
+    rev_df, rev_inv, rev_val, rev_px = _simulate_plan(
+        rev_amt, name_by_code, cat_by_code, dates)
+    return {
+        "since": since_date, "installments": len(dates),
+        "current": {"df": cur_df, "invested": cur_inv, "value": cur_val, "xirr": cur_px},
+        "suggested": {"df": rev_df, "invested": rev_inv, "value": rev_val, "xirr": rev_px},
+    }
+
+
 def build_broker_alternatives(port, bench_monthly, rf):
     """For each sub-category held, build a candidate pool = each holding's
     Direct-Growth twin + curated peers, compute metrics and rank."""
@@ -933,8 +1038,54 @@ def write_report(path, port, alloc, reb, sip_plan, alt, total, port_xirr):
 
 
 # --------------------------------------------------------------- broker render
+def render_sip_simulation(sim):
+    """Print the current-vs-suggested SIP backtest (fund level + portfolio)."""
+    print("\n" + "=" * 78)
+    print(f"SIP SIMULATION  (monthly SIPs from {sim['since']} to {dt.date.today()}, "
+          f"{sim['installments']} installments, bought at real AMFI NAVs)")
+    print("=" * 78)
+    for label, key in [("CURRENT plan", "current"), ("SUGGESTED plan", "suggested")]:
+        r = sim[key]
+        df = r["df"]
+        if df.empty:
+            print(f"\n{label}: nothing to simulate.")
+            continue
+        print(f"\n{label}")
+        d = df.copy()
+        for c in ["Monthly (₹)", "Invested (₹)", "Value (₹)", "Gain (₹)"]:
+            d[c] = d[c].map(lambda x: f"{x:,.0f}")
+        d["Gain %"] = d["Gain %"].map(lambda x: f"{x:+.1f}%")
+        d["Scheme"] = d["Scheme"].str.slice(0, 40)
+        with pd.option_context("display.max_columns", None, "display.width", 240,
+                               "display.max_colwidth", 42):
+            print(d[["Scheme", "Category", "Monthly (₹)", "Installments",
+                     "Invested (₹)", "Value (₹)", "Gain (₹)", "Gain %",
+                     "Since"]].to_string(index=False))
+        part = df[df["Since"] != ""]
+        if not part.empty:
+            print("  [partial history: " + ", ".join(
+                f"{p['Scheme'][:34].strip()} from {p['Since']}"
+                for _, p in part.iterrows()) + "]")
+        gainpct = 100 * (r["value"] - r["invested"]) / r["invested"] if r["invested"] else float("nan")
+        print(f"  Invested ₹{r['invested']:,.0f}  ->  Value ₹{r['value']:,.0f}  "
+              f"(gain ₹{r['value']-r['invested']:,.0f}, {gainpct:+.2f}%)   "
+              f"XIRR {pct(r['xirr'])}")
+    c, s = sim["current"], sim["suggested"]
+    if pd.notna(c["xirr"]) and pd.notna(s["xirr"]):
+        dx = (s["xirr"] - c["xirr"]) * 100
+        who = "SUGGESTED" if dx > 0 else "CURRENT"
+        print(f"\n  Verdict over this window: {who} plan is ahead by "
+              f"{abs(dx):.2f}pp XIRR ({pct(s['xirr'])} vs {pct(c['xirr'])}).")
+        if c["invested"] != s["invested"]:
+            print("  (Invested totals differ because some funds post-date the "
+                  "start month; XIRR is the apples-to-apples measure.)")
+    print("  SIP (cost-averaged) returns on a single historical path — "
+          "past performance is not predictive; not investment advice.")
+
+
 def render_broker(port, total, port_xirr, cat, sip_df, revised_sip, alt, rf,
-                  unresolved, bench_cagr3=float("nan"), bench_cagr5=float("nan")):
+                  unresolved, bench_cagr3=float("nan"), bench_cagr5=float("nan"),
+                  sim=None):
     print("\n" + "=" * 78)
     print(f"PORTFOLIO (rank & trim)   risk-free={rf*100:.1f}%   as of {dt.date.today()}")
     print("=" * 78)
@@ -1030,6 +1181,9 @@ def render_broker(port, total, port_xirr, cat, sip_df, revised_sip, alt, rf,
         print("  New SIP money should go into the Direct-Growth plan of each fund "
               "(lower expense).")
 
+    if sim is not None:
+        render_sip_simulation(sim)
+
     if alt is not None:
         print("\nALTERNATIVES  (Direct-Growth twins + peers, best-ranked first per category)")
         a = alt.copy()
@@ -1054,7 +1208,7 @@ def render_broker(port, total, port_xirr, cat, sip_df, revised_sip, alt, rf,
 
 
 def write_report_broker(path, port, cat, sip_df, revised_sip, alt, total,
-                        port_xirr, unresolved):
+                        port_xirr, unresolved, sim=None):
     with pd.ExcelWriter(path, engine="openpyxl") as w:
         pd.DataFrame({
             "Metric": ["Total current value", "Portfolio XIRR (val-wtd)",
@@ -1076,11 +1230,41 @@ def write_report_broker(path, port, cat, sip_df, revised_sip, alt, total,
             sip_df.to_excel(w, sheet_name="SIP Review", index=False)
         if revised_sip is not None and not revised_sip.empty:
             revised_sip.to_excel(w, sheet_name="Revised SIP", index=False)
+        if sim is not None:
+            _write_sim_sheet(w, sim)
         if alt is not None:
             alt.to_excel(w, sheet_name="Alternatives", index=False)
         if unresolved:
             pd.DataFrame({"Unresolved": unresolved}).to_excel(
                 w, sheet_name="Unresolved", index=False)
+
+
+def _write_sim_sheet(writer, sim):
+    """One 'SIP Simulation' sheet: both plans' fund rows (tagged) + a totals
+    block for comparison."""
+    frames = []
+    for label, key in [("Current", "current"), ("Suggested", "suggested")]:
+        df = sim[key]["df"]
+        if df.empty:
+            continue
+        d = df.copy()
+        d.insert(0, "Plan", label)
+        frames.append(d)
+    totals = []
+    for label, key in [("Current", "current"), ("Suggested", "suggested")]:
+        r = sim[key]
+        gp = 100 * (r["value"] - r["invested"]) / r["invested"] if r["invested"] else float("nan")
+        totals.append({
+            "Plan": label, "Scheme": "— TOTAL —",
+            "Category": f"{sim['installments']} SIPs from {sim['since']}",
+            "Invested (₹)": round(r["invested"]), "Value (₹)": round(r["value"]),
+            "Gain (₹)": round(r["value"] - r["invested"]),
+            "Gain %": round(gp, 2),
+            "XIRR %": None if pd.isna(r["xirr"]) else round(r["xirr"] * 100, 2),
+        })
+    out = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    out = pd.concat([out, pd.DataFrame(totals)], ignore_index=True)
+    out.to_excel(writer, sheet_name="SIP Simulation", index=False)
 
 
 # --------------------------------------------------------------- template
@@ -1141,12 +1325,30 @@ def main():
                     help="AMFI scheme code used as beta benchmark")
     ap.add_argument("--rf", type=float, default=DEFAULT_RF,
                     help="annual risk-free rate (decimal, e.g. 0.065)")
+    ap.add_argument("--simulate-sip", action="store_true",
+                    help="backtest the current vs suggested SIP plan from "
+                    "--since to today (broker mode only)")
+    ap.add_argument("--since", default=None,
+                    help="start month for --simulate-sip as YYYY-MM "
+                    "(default: 24 months before today)")
     a = ap.parse_args()
     if a.make_template:
         make_template(a.make_template)
         return
     if a.holdings:
-        analyse_broker(a.holdings, a.sip, a.benchmark, a.rf, a.output)
+        sim_since = None
+        if a.simulate_sip:
+            if a.since:
+                try:
+                    y, m = (int(x) for x in a.since.split("-")[:2])
+                    sim_since = dt.date(y, m, 1)
+                except Exception:
+                    ap.error("--since must be YYYY-MM, e.g. 2023-12")
+            else:
+                t = dt.date.today()
+                yr, mo = t.year - 2, t.month
+                sim_since = dt.date(yr, mo, 1)
+        analyse_broker(a.holdings, a.sip, a.benchmark, a.rf, a.output, sim_since)
         return
     if not a.input:
         ap.error("provide --holdings BROKER.xls [--sip SIP.xls], "

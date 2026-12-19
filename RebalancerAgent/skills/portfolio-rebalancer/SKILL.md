@@ -42,6 +42,7 @@ python3 scripts/rebalance.py \
   --output REPORT.xlsx
 # --sip is optional; omit it to skip the SIP review.
 # --benchmark <AMFI code> (default 120716 UTI Nifty 50) and --rf 0.065 also apply.
+# --simulate-sip [--since YYYY-MM]  backtests current vs suggested SIP (see below).
 ```
 
 The adapter (`scripts/ingest.py`) handles the messy reality of broker exports:
@@ -108,6 +109,26 @@ The adapter (`scripts/ingest.py`) handles the messy reality of broker exports:
    (lower expense ratio → its higher NAV-based CAGR *is* the switching gain)
    **plus curated peers**, all ranked by a composite of Sharpe/Sortino/3Y/5Y
    with beta shown for risk-filtering. Held funds are flagged.
+
+### SIP backtest (optional) — `--simulate-sip [--since YYYY-MM]`
+
+Adds a historical simulation that answers "would the **suggested** SIP plan
+have done better than the **current** one?". It invests *both* plans' monthly
+amounts on the 1st of each month from `--since` (default: 24 months ago) to
+today, buying units at the **real AMFI NAV** on each date, and values them at
+the latest NAV. For each plan it reports a **fund-level** table (monthly amount,
+installments, invested, value, gain, gain %) and portfolio totals with **XIRR**,
+then a verdict on which plan led over the window. Installments before a fund's
+inception are skipped and that fund is flagged as **partial history**; because
+plans hold different funds with different inception dates, invested totals can
+differ slightly — **XIRR is the apples-to-apples measure**. Results are printed
+and written to a **SIP Simulation** sheet.
+
+Reuses the codes/NAVs already resolved in the run, so it is cheap. These are
+**SIP (cost-averaged) returns on a single historical path** — they understate
+point-to-point CAGR and are not predictive. Longer windows that span a drawdown
+(e.g. `--since 2021-12`) give the risk-aware plan a fairer test than a recent
+bull-market year, where the higher-beta current mix tends to win a short sprint.
 
 ## Mode 2 — single template workbook (explicit targets)
 

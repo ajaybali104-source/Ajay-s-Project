@@ -76,6 +76,11 @@ Once both files are identified (holdings required, SIP optional):
    - If `numpy pandas openpyxl requests` are missing, `pip install` them first.
    - Pass `--benchmark <AMFI code>` / `--rf <rate>` only if the user asked for
      a specific benchmark or risk-free rate.
+   - If the user wants a **SIP backtest** (e.g. "simulate the suggested SIP over
+     the last N years", "how would it have done since 2021"), add
+     `--simulate-sip` and `--since YYYY-MM` (default without `--since` is 24
+     months). This compares the current vs suggested plan on real historical
+     NAVs and adds a SIP Simulation sheet.
    - The run makes many AMFI NAV fetches (~30–90s); let it finish.
 
 3. Read the engine's stdout and the written report. Verify sanity: holdings
@@ -97,6 +102,9 @@ engine actually produced:
   confirm the revised total equals the current monthly pool.
 - **Alternatives** — top Direct-plan switches (Regular→Direct expense win) and
   peer funds per category, with 3Y/5Y return + Sharpe/Sortino/beta.
+- **SIP backtest** (only if `--simulate-sip` was run) — the current vs suggested
+  plan's invested, value, gain and **XIRR** over the window, the fund-level
+  detail, and which plan led. Note any partial-history funds.
 - The path to the saved report and its sheet list.
 - Any unresolved funds the user should check.
 
